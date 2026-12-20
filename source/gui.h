@@ -230,8 +230,17 @@ public:
     void OnInputOpen();
     void OnInputClose();
 
-    bool IsInputOpen() const { return m_inputOpen; }
-    void ScrollChat(int lines) { m_scrollDelta += lines; }
+        bool IsInputOpen() const { return m_inputOpen; }
+    void ScrollChat(int lines) {
+        m_scrollDelta += lines;
+        m_scrollToBot = false;
+        // Bring the (possibly faded-out) chat back so the scroll is visible.
+        if (m_fadeState == FadeState::Idle || m_fadeState == FadeState::FadingOut)
+            m_fadeState = FadeState::FadingIn;
+        else if (m_fadeState == FadeState::Holding)
+            m_holdTimer = m_inputOpen ? fade.chatOpenSeconds : fade.holdSeconds;
+        if (m_alpha < 0.05f) m_alpha = 0.05f;
+    }
 
     static SAMPChatImGui& Get() {
         static SAMPChatImGui inst;
@@ -268,9 +277,10 @@ private:
     bool          m_fontsBuilt  = false;
     ImFont*       m_chatFont    = nullptr;
 
-    // Command history recall
+        // Command history recall
     int           m_nHistoryIndex = -1;
     char          m_szSavedInput[256] = {0};
+    std::vector<std::string> m_inputHistory;
 
     // Chat scroll
     int           m_scrollDelta = 0;

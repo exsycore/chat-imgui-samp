@@ -2,6 +2,28 @@
 #include <ctime>
 #include <cstdio>
 
+static void ChatImGuiGuiLog(const char* msg) {
+    FILE* f = nullptr;
+    fopen_s(&f, "chatimgui.log", "a");
+    if (f) { fprintf(f, "%s\n", msg); fflush(f); fclose(f); }
+}
+
+static std::string GetCurrentInputLanguage() {
+    HKL hkl = GetKeyboardLayout(0);
+    LANGID langId = LOWORD(hkl);
+    char buf[64] = {0};
+    if (GetLocaleInfoA(langId, LOCALE_SISO639LANGNAME, buf, sizeof(buf))) {
+        for (char* p = buf; *p; ++p)
+            *p = (char)std::toupper((unsigned char)*p);
+        return std::string(buf);
+    }
+    switch (PRIMARYLANGID(langId)) {
+        case LANG_THAI:    return "TH";
+        case LANG_ENGLISH:  return "EN";
+        default:           return "??";
+    }
+}
+
 static std::string GetCurrentTimestamp() {
     auto now = std::time(nullptr);
     auto tm  = std::localtime(&now);
@@ -101,6 +123,7 @@ static std::string ReorderColorTags(const std::string& input) {
 void SAMPChatImGui::Init(HWND hwnd, IDirect3DDevice9* device) {
     if (m_initialized) return;
     m_hwnd = hwnd;
+    ChatImGuiGuiLog("Init: start");
 
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -109,14 +132,17 @@ void SAMPChatImGui::Init(HWND hwnd, IDirect3DDevice9* device) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX9_Init(device);
 
-    BuildFonts();
+        BuildFonts();
+    if (!m_chatFont) ChatImGuiGuiLog("Init: WARNING m_chatFont is null");
+    else ChatImGuiGuiLog("Init: font built OK");
     ApplyTheme();
     SnapshotHistory();
 
     m_alpha     = fade.minAlpha;
     m_fadeState = FadeState::Idle;
     m_lastTick  = GetTickCount64();
-    m_initialized = true;
+        m_initialized = true;
+    ChatImGuiGuiLog("Init: done");
 }
 
 void SAMPChatImGui::Shutdown() {
@@ -423,7 +449,7 @@ void SAMPChatImGui::OnInputOpen() {
 
     namespace samp = SAMP_VERSION_NS;
     auto* pGame = samp::RefGame();
-    if (pGame) pGame->SetCursorMode(samp::CURSOR_LOCKCAM, FALSE);
+    if (pGame) pGame->SetCursorMode(samp::CURSOR_LOCKCAMANDCONTROL, FALSE);
 }
 
 void SAMPChatImGui::OnInputClose() {
@@ -581,7 +607,7 @@ void SAMPChatImGui::RenderChatWindow() {
     // Handle PageUp/PageDown
     if (m_scrollDelta != 0) {
         float lineH = ImGui::GetTextLineHeightWithSpacing();
-        ImGui::SetScrollY(ImGui::GetScrollY() - m_scrollDelta * lineH);
+        ImGui::SetScrollY(ImGui::GetScrollY() + m_scrollDelta * lineH);
         m_scrollDelta = 0;
     }
 
@@ -625,41 +651,46 @@ void SAMPChatImGui::RenderInputWindow() {
 
     ImGui::Begin("##SAMPInput", nullptr, flags);
 
-    ImGui::PushItemWidth(-1);
+        std::string lang = GetCurrentInputLanguage();
+
+    float badgePadX = 6.f, badgePadY = 2.f;
+    ImVec2 ts = ImGui::CalcTextSize(lang.c_str());
+    float badgeW = ts.x + badgePadX * 2.f;
+    float badgeH = ts.y + badgePadY * 2.f;
+
+    ImGui::PushItemWidth(-badgeW - 10.f);
     if (m_focusInput) {
         ImGui::SetKeyboardFocusHere();
         m_focusInput = false;
     }
 
-    auto callback = [](ImGuiInputTextCallbackData* data) -> int {
+        auto callback = [](ImGuiInputTextCallbackData* data) -> int {
         auto& self = SAMPChatImGui::Get();
-        namespace samp = SAMP_VERSION_NS;
-        auto* pInput = samp::RefInputBox();
-        if (!pInput) return 0;
 
         if (data->EventKey == ImGuiKey_UpArrow) {
-            if (pInput->m_nTotalRecall <= 0) return 0;
+            if (self.m_inputHistory.empty()) return 0;
             if (self.m_nHistoryIndex == -1) {
                 strncpy(self.m_szSavedInput, data->Buf, sizeof(self.m_szSavedInput) - 1);
-                self.m_nHistoryIndex = pInput->m_nTotalRecall - 1;
+                self.m_szSavedInput[sizeof(self.m_szSavedInput) - 1] = '\0';
+                self.m_nHistoryIndex = (int)self.m_inputHistory.size() - 1;
             } else if (self.m_nHistoryIndex > 0) {
                 self.m_nHistoryIndex--;
             }
             int idx = self.m_nHistoryIndex;
-            if (idx >= 0 && idx < pInput->m_nTotalRecall) {
+            if (idx >= 0 && idx < (int)self.m_inputHistory.size()) {
                 data->DeleteChars(0, data->BufTextLen);
-                data->InsertChars(0, pInput->m_szRecallBufffer[idx]);
+                data->InsertChars(0, self.m_inputHistory[idx].c_str());
             }
         } else if (data->EventKey == ImGuiKey_DownArrow) {
             if (self.m_nHistoryIndex == -1) return 0;
             self.m_nHistoryIndex++;
-            if (self.m_nHistoryIndex >= pInput->m_nTotalRecall) {
+            if (self.m_nHistoryIndex >= (int)self.m_inputHistory.size()) {
                 self.m_nHistoryIndex = -1;
                 data->DeleteChars(0, data->BufTextLen);
                 data->InsertChars(0, self.m_szSavedInput);
             } else {
                 data->DeleteChars(0, data->BufTextLen);
-                data->InsertChars(0, pInput->m_szRecallBufffer[self.m_nHistoryIndex]);
+                data->InsertChars(0, self.m_inputHistory[self.m_nHistoryIndex].c_str());
             }
         }
         return 0;
@@ -673,9 +704,15 @@ void SAMPChatImGui::RenderInputWindow() {
                                  m_inputBuf, sizeof(m_inputBuf),
                                  inputFlags, callback))
     {
-        namespace samp = SAMP_VERSION_NS;
+                namespace samp = SAMP_VERSION_NS;
         if (m_inputBuf[0] != '\0') {
-            std::string tisText = tis620::from_utf8(m_inputBuf);
+            std::string utf8Input(m_inputBuf);
+            if (m_inputHistory.empty() || m_inputHistory.back() != utf8Input) {
+                m_inputHistory.push_back(utf8Input);
+                if (m_inputHistory.size() > 50)
+                    m_inputHistory.erase(m_inputHistory.begin());
+            }
+            std::string tisText = tis620::from_utf8(m_inputBuf);
             if (tisText[0] == '/') {
                 if (tisText == "/q" || tisText == "/quit") {
                     samp::Commands::Quit("");
@@ -718,7 +755,21 @@ void SAMPChatImGui::RenderInputWindow() {
         }
     }
 
-    ImGui::PopItemWidth();
+        ImGui::PopItemWidth();
+
+    // Language badge on the same line as the input box
+    ImGui::SameLine(0.f, 6.f);
+    ImVec2 badgePos = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec4 bg(0.18f, 0.18f, 0.22f, 0.95f);
+    dl->AddRectFilled(badgePos, ImVec2(badgePos.x + badgeW, badgePos.y + badgeH),
+                      ImGui::ColorConvertFloat4ToU32(bg), 4.f);
+    dl->AddRect(badgePos, ImVec2(badgePos.x + badgeW, badgePos.y + badgeH),
+                IM_COL32(255, 255, 255, 70), 4.f);
+    dl->AddText(ImVec2(badgePos.x + badgePadX, badgePos.y + badgePadY),
+                IM_COL32(230, 230, 230, 255), lang.c_str());
+    ImGui::Dummy(ImVec2(badgeW, badgeH));
+
     ImGui::End();
     ImGui::PopFont();
     ImGui::PopStyleVar(2);
