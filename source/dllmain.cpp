@@ -27,6 +27,21 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+#include <cstdio>
+#include <cstring>
+
+static void ChatImGuiLog(const char* msg) {
+    FILE* f = nullptr;
+    fopen_s(&f, "chatimgui.log", "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fflush(f);
+        fclose(f);
+    }
+    OutputDebugStringA(msg);
+    OutputDebugStringA("\n");
+}
+
 // ============================================================
 //  Types & Structures
 // ============================================================
@@ -185,20 +200,26 @@ BOOL __cdecl Hooked_CharInputHandler(unsigned int nChar) {
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* pDev, const RECT* pSrc, const RECT* pDst, HWND hWnd, const RGNDATA* pDirty) {
-    static bool once = false;
+        static bool once = false;
     if (!once) {
+        ChatImGuiLog("Present: first call, hooking WndProc + Init");
         HWND gta = **reinterpret_cast<HWND**>(0xC17054);
         g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongA(gta, GWL_WNDPROC, (LONG)WndProcHook));
         SAMPChatImGui::Get().Init(gta, pDev);
+        ChatImGuiLog("Present: Init done");
         once = true;
-    }
+    }
     SAMPChatImGui::Get().Tick(pDev);
     return g_Present(pDev, pSrc, pDst, hWnd, pDirty);
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* pDev, D3DPRESENT_PARAMETERS* pp) {
     ImGui_ImplDX9_InvalidateDeviceObjects();
-    return g_Reset(pDev, pp);
+    HRESULT hr = g_Reset(pDev, pp);
+    if (SUCCEEDED(hr)) {
+        ImGui_ImplDX9_CreateDeviceObjects();
+    }
+    return hr;
 }
 
 // ============================================================
@@ -256,15 +277,33 @@ static void InstallHooks(const SAMPOffsets& o) {
     MH_EnableHook(GetVTableFunc(16));
 }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
-    if (reason != DLL_PROCESS_ATTACH) return TRUE;
-    g_dwSAMP = (DWORD)GetModuleHandleA("samp.dll");
-    if (!g_dwSAMP) return FALSE;
+static DWORD WINAPI InitThread(LPVOID) {
+    ChatImGuiLog("InitThread: waiting for samp.dll");
+    for (int i = 0; i < 300; ++i) {
+        g_dwSAMP = (DWORD)GetModuleHandleA("samp.dll");
+        if (g_dwSAMP) break;
+        Sleep(100);
+    }
+    if (!g_dwSAMP) { ChatImGuiLog("InitThread: samp.dll not found (timeout)"); return 0; }
+    char buf[128];
+    sprintf_s(buf, "InitThread: samp.dll base=0x%08X", g_dwSAMP);
+    ChatImGuiLog(buf);
     auto* nth = reinterpret_cast<IMAGE_NT_HEADERS*>(g_dwSAMP + reinterpret_cast<IMAGE_DOS_HEADER*>(g_dwSAMP)->e_lfanew);
     DWORD ep = nth->OptionalHeader.AddressOfEntryPoint;
+    sprintf_s(buf, "InitThread: entry point=0x%08X", ep);
+    ChatImGuiLog(buf);
     SAMPOffsets offsets{};
-    if (!GetOffsets(ep, offsets)) return FALSE;
+    if (!GetOffsets(ep, offsets)) { ChatImGuiLog("InitThread: unknown SA-MP version (offsets)"); return 0; }
     MH_Initialize();
     InstallHooks(offsets);
-    return TRUE;
+    ChatImGuiLog("InitThread: hooks installed");
+    return 0;
 }
+
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    ChatImGuiLog("DllMain: DLL_PROCESS_ATTACH");
+    // Defer: ASI loader may run before samp.dll is loaded.
+    CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
+    return TRUE;
+}
